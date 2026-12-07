@@ -607,6 +607,8 @@ BOT_COMMANDS = [
     {"command": "set", "description": "Change a setting: /set interval 60"},
     {"command": "retry", "description": "Re-queue failed items"},
     {"command": "clear", "description": "Delete all queued items"},
+    {"command": "fwd", "description": "Forwarder status and control: /fwd help"},
+    {"command": "backfill", "description": "Forward past posts: /backfill 50 | from=DATE to=DATE"},
     {"command": "backup", "description": "Back up to the GitHub gist now"},
     {"command": "update", "description": "Update the bots from GitHub and restart"},
 ]
@@ -700,6 +702,156 @@ def self_update(here: Optional[Path] = None) -> Tuple[str, List[str], str]:
     return "updated", [t.name for t, _ in staged], ""
 
 
+# ---------------------------------------------------------------------------
+# Forwarder control (talks to channel_forwarder.py through small files in CONTROL_DIR)
+# ---------------------------------------------------------------------------
+# Commands go out as cmd-*.json; the forwarder answers with out-*.json messages (sent to the admin below)
+# and keeps status.json up to date. Both scripts must therefore share the same folder (or CONTROL_DIR).
+
+FWD_HELP = (
+    "🛰 <b>Forwarder control</b>\n\n"
+    "<code>/fwd</code> · status\n"
+    "<code>/backfill 50</code> · last 50 posts per source\n"
+    "<code>/backfill all</code> · whole history (from the saved checkpoint)\n"
+    "<code>/backfill from=2026-11-30 to=2026-12-06 dry</code> · date window, preview only\n"
+    "  options: <code>from_id=N</code> <code>to_id=N</code> <code>source=@chan</code> <code>reset</code> (ignore checkpoint) "
+    "<code>dry</code> (log only); times: <code>from=2026-11-30T09:00</code>\n"
+    "<code>/fwd set backfill_delay 5</code> · change a setting (<code>/fwd set</code> lists them; <code>reset</code> restores the default)\n"
+    "<code>/fwd set skip_words +vip -promo</code> · add / remove list items (or give a full list; <code>none</code> clears)\n"
+    "<code>/fwd pause</code> · <code>/fwd resume</code> · <code>/fwd cancel</code> (stop the running backfill) · "
+    "<code>/fwd reset [@source]</code> (clear checkpoint) · <code>/fwd restart</code>\n\n"
+    "<i>Dates are in the host's local time. A date-window backfill never moves the checkpoint.</i>"
+)
+
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2})?$")
+
+
+def control_dir() -> Path:
+    return Path(os.environ.get("CONTROL_DIR") or Path(__file__).resolve().parent / "control")
+
+
+def send_control(cmd: str, args: dict, chat_id: int) -> None:
+    d = control_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    final = d / f"cmd-{time.time_ns()}.json"
+    tmp = d / (final.name + ".tmp")
+    tmp.write_text(json.dumps({"cmd": cmd, "args": args, "chat_id": chat_id}), encoding="utf-8")
+    os.replace(tmp, final)
+
+
+def parse_backfill_args(args: List[str]) -> Tuple[Optional[dict], str]:
+    """'50 from=2026-11-30 to=2026-12-06 dry' -> (job dict, '') or (None, reason)."""
+    job: Dict[str, Any] = {"spec": "", "from": "", "to": "", "from_id": 0, "to_id": 0, "dry_run": False, "reset": False, "source": ""}
+    for tok in args:
+        low = tok.lower()
+        if low == "all" or tok.isdigit():
+            if job["spec"]:
+                return None, "give only one amount"
+            if tok.isdigit() and int(tok) < 1:
+                return None, "the amount must be at least 1"
+            job["spec"] = low
+        elif low in ("dry", "dry-run", "dryrun", "test"):
+            job["dry_run"] = True
+        elif low in ("reset", "fresh"):
+            job["reset"] = True
+        elif "=" in tok:
+            k, _, v = tok.partition("=")
+            k = k.lower().replace("-", "_")
+            if k in ("from", "to"):
+                if not _DATE_RE.match(v):
+                    return None, f"'{v}' is not a date (use YYYY-MM-DD or YYYY-MM-DDTHH:MM)"
+                job[k] = v.replace("T", " ")
+            elif k in ("from_id", "to_id"):
+                if not v.isdigit():
+                    return None, f"{k} must be a number"
+                job[k] = int(v)
+            elif k in ("source", "src", "channel"):
+                job["source"] = v
+            else:
+                return None, f"unknown option '{k}'"
+        else:
+            return None, f"I don't understand '{tok}'"
+    if not job["spec"] and not job["from"] and not job["to"]:
+        return None, "give an amount (50 or all) or a from=/to= date"
+    return job, ""
+
+
+def read_forwarder_status(max_age: float = 30.0) -> Optional[dict]:
+    """The forwarder's latest status snapshot, or None when it is not running (file missing or stale)."""
+    try:
+        st = json.loads((control_dir() / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict) or time.time() - float(st.get("ts") or 0) > max_age:
+        return None
+    return st
+
+
+def _ago(ts: float) -> str:
+    if not ts:
+        return "never"
+    secs = max(0, int(time.time() - ts))
+    if secs < 90:
+        return f"{secs}s ago"
+    if secs < 5400:
+        return f"{secs // 60}m ago"
+    return f"{secs // 3600}h ago"
+
+
+def _fmt_setting(v: Any) -> str:
+    if isinstance(v, bool):
+        return "on" if v else "off"
+    if isinstance(v, list):
+        return ", ".join(str(x) for x in v) or "(none)"
+    return str(v) if v != "" else "(none)"
+
+
+def fmt_forwarder_status(st: Optional[dict]) -> str:
+    if st is None:
+        return ("🛰 <b>Forwarder</b>: not running (no recent status).\n"
+                "Start it (e.g. <code>python run_both.py</code>). Commands sent now are applied when it starts.\n\n"
+                "<code>/fwd help</code>")
+    lines = [f"🛰 <b>Forwarder</b> · {'⏸ PAUSED' if st.get('paused') else '🟢 RUNNING'}"
+             + (" · 🧪 DRY-RUN" if (st.get("settings") or {}).get("dry_run") else "")]
+    lines.append("• Sources: " + html.escape(", ".join(st.get("sources") or []) or "(none)"))
+    job = st.get("job")
+    if job:
+        js = st.get("job_stats") or {}
+        lines.append(f"• Backfill: <b>{html.escape(str(job.get('text')))}</b> · running {_ago(job.get('started') or 0).replace(' ago', '')} · "
+                     f"sent {js.get('sent', 0)}, skipped {js.get('skipped', 0)}, failed {js.get('failed', 0)}")
+    else:
+        lines.append("• Backfill: idle")
+    if st.get("queued_jobs"):
+        lines.append(f"• Queued backfills: {st['queued_jobs']}")
+    lines.append(f"• Live: forwarded <b>{st.get('live_forwarded', 0)}</b>, skipped {st.get('live_skipped', 0)} · last forward {_ago(st.get('last_forward') or 0)}")
+    over = set(st.get("overridden") or [])
+    lines.append("\n<b>Settings</b> (✎ = changed from DM)")
+    for k, v in (st.get("settings") or {}).items():
+        lines.append(f"{'✎ ' if k in over else '• '}<code>{k}</code> = <code>{html.escape(_fmt_setting(v))}</code>")
+    lines.append("\n<code>/fwd help</code> · <code>/fwd set key value</code>")
+    return "\n".join(lines)
+
+
+def deliver_forwarder_replies(send: Any) -> int:
+    """Pass the forwarder's out-*.json messages to send(chat_id, text) and delete them."""
+    d = control_dir()
+    n = 0
+    if not d.is_dir():
+        return 0
+    for p in sorted(d.glob("out-*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            send(int(data["chat_id"]), str(data["text"]))
+            n += 1
+        except Exception as exc:
+            log.warning("Bad forwarder message %s: %s", p.name, exc)
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    return n
+
+
 def apply_saved_settings(cfg: Config, db: QueueDB) -> None:
     def _i(k: str, attr: str, lo: int, hi: int) -> None:
         v = db.get_setting(k)
@@ -790,12 +942,13 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
             f"• Caption: <b>{html.escape(cfg.caption_mode)}</b> · Extra tags: <code>{html.escape(cfg.extra_hashtags or '(none)')}</code>\n\n"
             + (f"⚠️ {st['failed']} failed item(s): <code>/retry</code> puts them back.\n" if st["failed"] else "")
             + "\nCommands: <code>/post [n]</code> · <code>/pause</code> · <code>/resume</code> · "
-            "<code>/set interval 45</code> · <code>/set random 30 90</code> · <code>/retry</code> · <code>/clear</code> · <code>/backup</code> · <code>/update</code>"
+            "<code>/set interval 45</code> · <code>/set random 30 90</code> · <code>/retry</code> · <code>/clear</code> · <code>/fwd</code> · <code>/backup</code> · <code>/update</code>"
         )
 
     def scheduler_loop() -> None:
         while not STOP.is_set():
             flush_ready_albums(force=False)
+            deliver_forwarder_replies(send_reply)
             paused = db.get_setting("paused", "0") == "1"
             now = time.time()
             if not paused and not in_quiet_hours(cfg.quiet_hours) and now >= next_run_box[0]:
@@ -864,6 +1017,39 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                         n_req = int(args[0]) if args and args[0].isdigit() else cfg.posts_per_run
                         sent = post_random_batch(cfg, db, max(1, min(10, n_req)))
                         send_reply(chat_id, f"✅ Posted <b>{sent}</b> item(s) to channel." if sent else "⚠️ Queue is empty.")
+                    elif cmd in ("/fwd", "/forwarder", "/backfill"):
+                        fargs = (["backfill"] + args) if cmd == "/backfill" else args
+                        sub = fargs[0].lower() if fargs else "status"
+                        rest = fargs[1:]
+                        running = read_forwarder_status() is not None
+                        if sub in ("status", "show"):
+                            send_reply(chat_id, fmt_forwarder_status(read_forwarder_status()))
+                        elif sub in ("help", "?"):
+                            send_reply(chat_id, FWD_HELP)
+                        elif sub == "set":
+                            if len(rest) < 2:
+                                st_now = read_forwarder_status()
+                                keys = ", ".join((st_now or {}).get("settings", {}).keys()) or "see /fwd help"
+                                send_reply(chat_id, "Usage: <code>/fwd set key value</code>\nKeys: <code>" + html.escape(keys) + "</code>")
+                            else:
+                                send_control("set", {"key": rest[0], "value": " ".join(rest[1:])}, chat_id)
+                                if not running:
+                                    send_reply(chat_id, "ℹ️ The forwarder is not running; this applies when it starts.")
+                        elif sub == "backfill":
+                            job, err = parse_backfill_args(rest)
+                            if job is None:
+                                send_reply(chat_id, f"⚠️ {html.escape(err)}\n\n" + FWD_HELP)
+                            else:
+                                send_control("backfill", job, chat_id)
+                                send_reply(chat_id, "📨 Sent to the forwarder." if running else "ℹ️ The forwarder is not running; the backfill starts when it does.")
+                        elif sub in ("pause", "resume", "cancel", "restart"):
+                            send_control(sub, {}, chat_id)
+                            if not running:
+                                send_reply(chat_id, "ℹ️ The forwarder is not running; this applies when it starts.")
+                        elif sub == "reset":
+                            send_control("reset", {"source": rest[0] if rest else ""}, chat_id)
+                        else:
+                            send_reply(chat_id, FWD_HELP)
                     elif cmd == "/backup":
                         if not (gist_backup and gist_backup.enabled()):
                             send_reply(chat_id, "Backups are off. Set <code>GIST_TOKEN</code> (a GitHub token with only the gist scope).")

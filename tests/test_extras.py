@@ -154,6 +154,20 @@ class Misc(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertNotIn("scope", calls[1])
 
+    def test_forwarder_restart_code_restarts_only_forwarder(self):
+        sup = rb.Supervisor({"poster": ["x"], "forwarder": ["y"]})
+
+        class P:
+            def __init__(self, code): self.code, self.pid = code, 1
+            def poll(self): return self.code
+        started = []
+        sup.start = lambda n: (started.append(n), sup.procs.__setitem__(n, P(None)), sup.started.__setitem__(n, time.time()))
+        sup.procs = {"poster": P(None), "forwarder": P(76)}
+        sup.started = {"poster": time.time(), "forwarder": time.time()}
+        sup.step()
+        self.assertEqual(started, ["forwarder"])
+        self.assertEqual(sup.fast_crashes, 0)
+
     def test_launcher_commands_and_rollback(self):
         with mock.patch.dict(os.environ, {"TG_API_ID": "", "SOURCE_CHANNELS": ""}):
             self.assertEqual(list(rb.build_commands()), ["poster"])

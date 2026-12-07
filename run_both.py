@@ -12,6 +12,7 @@ What it does:
   2. Starts the queue poster, and the forwarder when it is configured (TG_API_ID and SOURCE_CHANNELS set).
   3. Restarts either one if it crashes (with a growing delay).
   4. When the poster exits with code 75 (after /update), restarts both so the new code is used.
+     When the forwarder exits with code 76 (after /fwd set sources|target, /fwd restart), restarts just the forwarder.
   5. If a freshly updated version keeps crashing at once, puts the previous files (*.bak) back.
 
 Optional environment:
@@ -33,7 +34,8 @@ from pathlib import Path
 from typing import Dict, List
 
 HERE = Path(__file__).resolve().parent
-RESTART_EXIT_CODE = 75
+RESTART_EXIT_CODE = 75                                      # poster: restart both (after /update)
+FORWARDER_RESTART_CODE = 76                                 # forwarder: restart just itself (after /fwd set sources ...)
 FAST_CRASH_SECONDS = 30
 ROLLBACK_AFTER = 3
 
@@ -143,6 +145,10 @@ class Supervisor:
             if name == "poster" and code == RESTART_EXIT_CODE:
                 self.restart_everything()
                 return
+            if name == "forwarder" and code == FORWARDER_RESTART_CODE:
+                log.info("Forwarder asked for a restart.")
+                self.start("forwarder")
+                continue
             lived = time.time() - self.started[name]
             log.warning("%s exited with code %s after %.0fs", name, code, lived)
             if self.after_update and lived < FAST_CRASH_SECONDS:

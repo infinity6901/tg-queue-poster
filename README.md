@@ -64,6 +64,7 @@ Optional:
 | `/set extra_hashtags #tag` | Extra hashtags |
 | `/set quiet_hours 23:30-07:00` or `none` | Quiet hours (validated) |
 | `/retry` | Put failed items back in the queue |
+| `/fwd`, `/backfill …` | Control the channel forwarder (status, backfill, settings): see below |
 | `/backup` | Back up to the gist right now |
 | `/update` | Download the newest scripts from GitHub, install them and restart (see below) |
 | `/clear` | Delete queued items and forget their dedupe keys, so they can be queued again |
@@ -84,6 +85,30 @@ It restores missing data from the gist, starts the poster and the forwarder (the
 The forwarder runs as **your own Telegram account**, so set `TARGET_BOT` to this bot's username and put your own user id in `ADMIN_USER_ID`. You then control the bot from your normal account, in the same chat the forwarded posts arrive in.
 
 On a host with no terminal, log in once on your computer, generate a Telethon `StringSession`, and put it in `TG_SESSION`.
+
+## Controlling the forwarder from the DM
+
+When `channel_forwarder.py` runs next to the poster (same folder, or the same `CONTROL_DIR`), you can drive it from your admin DM. The two programs talk through small files in a `control/` folder.
+
+| Command | What it does |
+|---|---|
+| `/fwd` | Status: running or paused, sources, current backfill with live counts, live forwards, last forward, every setting (✎ marks ones you changed) |
+| `/backfill 50` | Forward the last 50 posts of each source |
+| `/backfill all` | Forward the whole history, continuing from the saved checkpoint |
+| `/backfill from=2026-11-30 to=2026-12-06` | Forward only that date window (host's local time). Add a time with `from=2026-11-30T09:00` |
+| `/backfill … dry` | Preview only: logs what would be kept or skipped, forwards nothing |
+| `/backfill … source=@chan` | Only that source (`@username`, id or part of the title) |
+| `/backfill … from_id=N to_id=N` | Limit by message id |
+| `/backfill … reset` | Ignore the saved checkpoint for this run |
+| `/fwd set key value` | Change a setting while it runs (see below). `/fwd set` lists the keys; `/fwd set key reset` restores the default |
+| `/fwd pause`, `/fwd resume` | Hold or release forwarding (live posts wait and go out after resume) |
+| `/fwd cancel` | Stop the running backfill and drop queued ones |
+| `/fwd reset [@source]` | Clear the saved checkpoint |
+| `/fwd restart` | Restart the forwarder |
+
+Backfills run alongside live forwarding, one at a time, and the forwarder messages you when each one starts and finishes. A date-window backfill never moves the checkpoint, so testing a week of history can't make a later full backfill skip older posts.
+
+Settings you can change: `media_only`, `photos_only`, `skip_forwards`, `skip_links`, `skip_buttons`, `drop_author`, `dry_run` (on/off), `max_caption_len`, `forward_delay`, `backfill_delay` (seconds), `skip_words`, `allow_links`, `sources`, `target`. List settings take a full list (`/fwd set skip_words vip promo`), `+item` / `-item` to add or remove (`/fwd set skip_words +ads -promo`), or `none` to clear. Changes are saved (in `forwarder_settings.json`, included in the gist backup) and survive restarts; `dry_run` is the exception and always resets to off on restart. `sources` and `target` restart the forwarder to take effect.
 
 ## Updating with `/update`
 

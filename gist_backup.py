@@ -10,7 +10,8 @@ the local files are missing. Standard library only.
 What is saved:
   * the queue database (queued items, failed items, dedupe keys, /set settings)
     as compressed JSON. Posted items keep only their dedupe keys, so it stays small.
-  * forwarder_state.json (the channel forwarder's resume checkpoint), if present.
+  * forwarder_state.json (the channel forwarder's resume checkpoint) and forwarder_settings.json
+    (settings changed from the admin DM), if present.
 
 What is never saved: the bot token, the Telegram session, or any other secret.
 
@@ -44,6 +45,7 @@ API = "https://api.github.com"
 DESCRIPTION = "tg-queue-poster backup (auto-generated, safe to delete)"
 QUEUE_FILE = "queue_backup.json.gz.b64"
 STATE_FILE = "forwarder_state.json"
+SETTINGS_FILE = "forwarder_settings.json"      # sits next to the state file; holds settings changed from the admin DM
 WARN_BYTES = 8 * 1024 * 1024
 HERE = Path(__file__).resolve().parent
 
@@ -211,6 +213,9 @@ def backup(db_path: Path, state_path: Path, force: bool = False) -> str:
         files[QUEUE_FILE] = {"content": pack(export_queue(db_path))}
     if state_path.is_file():
         files[STATE_FILE] = {"content": state_path.read_text(encoding="utf-8")}
+    settings_path = state_path.with_name(SETTINGS_FILE)
+    if settings_path.is_file():
+        files[SETTINGS_FILE] = {"content": settings_path.read_text(encoding="utf-8")}
     if not files:
         return "nothing"
     digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest()
@@ -238,7 +243,9 @@ def restore_if_missing(db_path: Path, state_path: Path) -> List[str]:
         return restored
     need_db = (not db_path.is_file()) or _db_is_empty(db_path)
     need_state = not state_path.is_file()
-    if not (need_db or need_state):
+    settings_path = state_path.with_name(SETTINGS_FILE)
+    need_settings = not settings_path.is_file()
+    if not (need_db or need_state or need_settings):
         return restored
     gist_id = find_gist_id()
     if not gist_id:
@@ -255,6 +262,10 @@ def restore_if_missing(db_path: Path, state_path: Path) -> List[str]:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         state_path.write_text(files[STATE_FILE], encoding="utf-8")
         restored.append("forwarder state")
+    if need_settings and files.get(SETTINGS_FILE):
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(files[SETTINGS_FILE], encoding="utf-8")
+        restored.append("forwarder settings")
     if restored:
         log.info("Restored from gist: %s", ", ".join(restored))
     return restored
