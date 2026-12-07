@@ -13,6 +13,10 @@ A zero-dependency Telegram bot that collects media in a queue and reposts it to 
 - **Safe failures**: network errors, Telegram 5xx and flood limits are retried, and the item stays queued. Only a real rejection (bad or expired file id) marks it failed, and `/retry` puts failed items back.
 - **Admin only**: only the listed `ADMIN_USER_ID`s can feed or control the bot. The bot refuses to start without one.
 - **Restart-safe**: an item interrupted mid-post returns to the queue on restart. The scheduler and `/post` never send the same item twice.
+- **Several admins**: `ADMIN_USER_ID=111,222` (comma or space separated). Every listed user can feed and control the bot.
+- **`/update`**: updates the bots from GitHub and restarts them, no host access needed.
+- **Gist backup**: queue and checkpoint are saved to a GitHub gist and restored automatically if the host wipes its disk.
+- **Command menu**: the commands are registered in Telegram, so they show up when you type `/`.
 - Optional HTTP health endpoint via `PORT`.
 
 ## Setup
@@ -60,10 +64,40 @@ Optional:
 | `/set extra_hashtags #tag` | Extra hashtags |
 | `/set quiet_hours 23:30-07:00` or `none` | Quiet hours (validated) |
 | `/retry` | Put failed items back in the queue |
+| `/backup` | Back up to the gist right now |
+| `/update` | Download the newest scripts from GitHub, install them and restart (see below) |
 | `/clear` | Delete queued items and forget their dedupe keys, so they can be queued again |
 | any other message | Shows queue status |
 
 Settings changed with `/set` are saved in the database and survive restarts.
+
+## Running both programs on one host
+
+`run_both.py` is a launcher for hosts that give you a single startup command. Put `queue_poster_bot.py`, `channel_forwarder.py` (from [TG-channel-forwarder](https://github.com/infinity6901/TG-channel-forwarder)), `gist_backup.py` and `run_both.py` in one folder, install Telethon (`pip install telethon`) and start it with:
+
+```bash
+python run_both.py
+```
+
+It restores missing data from the gist, starts the poster and the forwarder (the forwarder only when `TG_API_ID`, `TG_API_HASH` and `SOURCE_CHANNELS` are set), and restarts either one if it crashes. Set `FORWARDER_ARGS` for extra forwarder flags (e.g. `--backfill 50`) and `RUN_FORWARDER=0` to run only the poster. Both programs read the same environment, so one `.env` (or the host's variable panel) is enough.
+
+The forwarder runs as **your own Telegram account**, so set `TARGET_BOT` to this bot's username and put your own user id in `ADMIN_USER_ID`. You then control the bot from your normal account, in the same chat the forwarded posts arrive in.
+
+On a host with no terminal, log in once on your computer, generate a Telethon `StringSession`, and put it in `TG_SESSION`.
+
+## Updating with `/update`
+
+`/update` downloads `queue_poster_bot.py`, `gist_backup.py` and `run_both.py` from this repo's `main` branch, plus `channel_forwarder.py` from TG-channel-forwarder, for whichever of those files exist in the folder. It only installs if every download is the expected script and compiles; otherwise nothing changes. Old versions are kept as `*.bak`. After installing, the bot restarts itself, and under `run_both.py` both programs restart.
+
+If an updated version crashes straight away three times in a row, `run_both.py` puts the `*.bak` files back.
+
+Set `SELF_UPDATE=1` (and `SELF_UPDATE_HOURS`) to also check automatically. Use `SELF_UPDATE_BASE` / `FORWARDER_UPDATE_BASE` to update from a fork. Only enable this for repos you trust: whatever is on `main` runs on your host.
+
+## Backup to a GitHub gist
+
+Set `GIST_TOKEN` to a GitHub token with **only the `gist` scope**. The bot then uploads the queue (queued and failed items, dedupe keys, `/set` settings) and the forwarder's `forwarder_state.json` a few minutes after something changes (`BACKUP_MINUTES`, default 15), and restores them on start when the local files are missing. `/backup` uploads immediately. The bot token and Telegram session are never uploaded.
+
+The gist is found by its description, so you don't need `GIST_ID` unless you want to pin one. A "secret" gist is unlisted, not private: anyone with its link can read it. It contains file ids, captions and channel ids.
 
 ## Tests
 

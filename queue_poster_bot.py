@@ -33,6 +33,16 @@ Optional (defaults in brackets):
   TZ=Asia/Kolkata                      # timezone for logs & quiet hours
   PORT=                                # optional HTTP health endpoint port
 
+Self-update & backup (optional, see README):
+  SELF_UPDATE=0                        # 1 = also check for a new version every SELF_UPDATE_HOURS
+  SELF_UPDATE_HOURS=6
+  SELF_UPDATE_BASE=                    # raw-file base URL; default: this repo's main branch
+  FORWARDER_UPDATE_BASE=               # same, for channel_forwarder.py (if it sits next to this script)
+  GIST_TOKEN=                          # GitHub token (gist scope only) -> back up / restore via a gist
+  GIST_ID=                             # optional, found automatically when blank
+  BACKUP_MINUTES=15
+  STATE_FILE=forwarder_state.json      # the forwarder's checkpoint, included in the backup if present
+
 Run
 ---
   python queue_poster_bot.py
@@ -46,6 +56,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import signal
 import sqlite3
 import sys
@@ -58,6 +69,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+try:
+    import gist_backup
+except ImportError:                                         # the single-file install still works, just without backups
+    gist_backup = None  # type: ignore[assignment]
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -66,6 +82,8 @@ log = logging.getLogger("queue_poster_bot")
 
 STOP = threading.Event()
 WAKE = threading.Event()
+RESTART = threading.Event()                                 # set by /update: exit and come back with the new code
+RESTART_EXIT_CODE = 75                                      # tells run_both.py to restart everything
 UA = "queue-poster-bot/1.0"
 _HASHTAG_RE = re.compile(r"#[^\s#@.,;:!?()\[\]{}<>\"']+")
 
@@ -567,6 +585,121 @@ def post_random_batch(cfg: Config, db: QueueDB, count: Optional[int] = None) -> 
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Self-update (/update) and bot command menu
+# ---------------------------------------------------------------------------
+
+_RAW_POSTER = "https://raw.githubusercontent.com/infinity6901/tg-queue-poster/main/"
+_RAW_FORWARDER = "https://raw.githubusercontent.com/infinity6901/tg-channel-forwarder/main/"
+# every file is checked for a marker before it is installed, so an error page can never replace a script
+_UPDATE_FILES = {
+    "queue_poster_bot.py": ("poster", "def run_bot("),
+    "gist_backup.py": ("poster", "def restore_if_missing("),
+    "run_both.py": ("poster", "def supervise("),
+    "channel_forwarder.py": ("forwarder", "def evaluate_post("),
+}
+
+BOT_COMMANDS = [
+    {"command": "status", "description": "Queue and schedule status"},
+    {"command": "post", "description": "Post queued items now: /post [n]"},
+    {"command": "pause", "description": "Pause scheduled posting"},
+    {"command": "resume", "description": "Resume scheduled posting"},
+    {"command": "set", "description": "Change a setting: /set interval 60"},
+    {"command": "retry", "description": "Re-queue failed items"},
+    {"command": "clear", "description": "Delete all queued items"},
+    {"command": "backup", "description": "Back up to the GitHub gist now"},
+    {"command": "update", "description": "Update the bots from GitHub and restart"},
+]
+
+
+def register_commands(cfg: Config) -> None:
+    """Show the commands in each admin's Telegram menu (falls back to the default menu)."""
+    cmds = json.dumps(BOT_COMMANDS)
+    failed = False
+    for uid in sorted(cfg.admin_ids):
+        try:
+            tg_call(cfg, "setMyCommands", {"commands": cmds, "scope": json.dumps({"type": "chat", "chat_id": uid})})
+        except Exception as exc:                            # e.g. that admin has not opened the bot yet
+            log.info("Could not set the command menu for admin %s: %s", uid, exc)
+            failed = True
+    if failed:
+        try:
+            tg_call(cfg, "setMyCommands", {"commands": cmds})
+        except Exception as exc:
+            log.warning("Could not register bot commands: %s", exc)
+
+
+def _update_sources(here: Path) -> Dict[str, str]:
+    """name -> download URL, for every known file that exists next to this script (this script always)."""
+    bases = {
+        "poster": (os.environ.get("SELF_UPDATE_BASE") or _RAW_POSTER).strip(),
+        "forwarder": (os.environ.get("FORWARDER_UPDATE_BASE") or _RAW_FORWARDER).strip(),
+    }
+    out: Dict[str, str] = {}
+    for name, (group, _marker) in _UPDATE_FILES.items():
+        if name == Path(__file__).name or (here / name).is_file():
+            base = bases[group] if bases[group].endswith("/") else bases[group] + "/"
+            out[name] = base + name
+    return out
+
+
+def _fetch_text(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("update URL must be HTTPS without embedded credentials")
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read(5 * 1024 * 1024 + 1)
+    if len(raw) > 5 * 1024 * 1024:
+        raise ValueError("download is unexpectedly large")
+    return raw.decode("utf-8").replace("\r\n", "\n")
+
+
+def self_update(here: Optional[Path] = None) -> Tuple[str, List[str], str]:
+    """Download the newest version of every bundled file. Returns (status, changed names, error text).
+
+    status is 'updated', 'current' or 'failed'. All-or-nothing: if any file fails to download, is not the
+    expected script, or does not compile, nothing is installed. Replaced files are kept as <name>.bak.
+    """
+    here = here or Path(__file__).resolve().parent
+    staged: List[Tuple[Path, str]] = []
+    try:
+        for name, url in _update_sources(here).items():
+            text = _fetch_text(url)
+            marker = _UPDATE_FILES[name][1]
+            if marker not in text:
+                raise ValueError(f"{name}: download does not look like the right script")
+            compile(text, name, "exec")                     # refuse files with syntax errors
+            target = here / name
+            old = target.read_text(encoding="utf-8").replace("\r\n", "\n") if target.is_file() else None
+            if text != old:
+                staged.append((target, text))
+    except Exception as exc:
+        log.warning("Update skipped: %s", exc)
+        return "failed", [], str(exc)
+    if not staged:
+        return "current", [], ""
+    tmps: List[Tuple[Path, Path]] = []
+    try:
+        for target, text in staged:
+            tmp = target.with_name(target.name + ".new")
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            tmps.append((target, tmp))
+        for target, tmp in tmps:
+            if target.is_file():
+                shutil.copy2(target, target.with_name(target.name + ".bak"))
+            os.replace(tmp, target)
+    except Exception as exc:
+        log.warning("Update failed while installing: %s", exc)
+        return "failed", [], str(exc)
+    finally:
+        for _t, tmp in tmps:
+            if tmp.exists():
+                tmp.unlink()
+    return "updated", [t.name for t, _ in staged], ""
+
+
 def apply_saved_settings(cfg: Config, db: QueueDB) -> None:
     def _i(k: str, attr: str, lo: int, hi: int) -> None:
         v = db.get_setting(k)
@@ -657,7 +790,7 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
             f"• Caption: <b>{html.escape(cfg.caption_mode)}</b> · Extra tags: <code>{html.escape(cfg.extra_hashtags or '(none)')}</code>\n\n"
             + (f"⚠️ {st['failed']} failed item(s): <code>/retry</code> puts them back.\n" if st["failed"] else "")
             + "\nCommands: <code>/post [n]</code> · <code>/pause</code> · <code>/resume</code> · "
-            "<code>/set interval 45</code> · <code>/set random 30 90</code> · <code>/retry</code> · <code>/clear</code>"
+            "<code>/set interval 45</code> · <code>/set random 30 90</code> · <code>/retry</code> · <code>/clear</code> · <code>/backup</code> · <code>/update</code>"
         )
 
     def scheduler_loop() -> None:
@@ -675,6 +808,19 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
         flush_ready_albums(force=True)
 
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    register_commands(cfg)
+    hours = env_int("SELF_UPDATE_HOURS", 6, 1, 24 * 30)
+    if (os.environ.get("SELF_UPDATE") or "").strip().lower() in ("1", "true", "yes", "on"):
+        def auto_update_loop() -> None:
+            while not STOP.wait(hours * 3600):
+                status, changed, _err = self_update()
+                if status == "updated":
+                    log.info("Auto-update installed %s; restarting.", ", ".join(changed))
+                    RESTART.set()
+                    STOP.set()
+                    WAKE.set()
+
+        threading.Thread(target=auto_update_loop, daemon=True).start()
     log.info("Queue Poster Bot started -> target %s", cfg.chat_id)
 
     offset = 0
@@ -718,6 +864,29 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                         n_req = int(args[0]) if args and args[0].isdigit() else cfg.posts_per_run
                         sent = post_random_batch(cfg, db, max(1, min(10, n_req)))
                         send_reply(chat_id, f"✅ Posted <b>{sent}</b> item(s) to channel." if sent else "⚠️ Queue is empty.")
+                    elif cmd == "/backup":
+                        if not (gist_backup and gist_backup.enabled()):
+                            send_reply(chat_id, "Backups are off. Set <code>GIST_TOKEN</code> (a GitHub token with only the gist scope).")
+                        else:
+                            try:
+                                flush_ready_albums(force=True)
+                                res = gist_backup.backup(cfg.db_path, gist_backup.default_paths()[1], force=True)
+                                send_reply(chat_id, "☁️ Backup saved to your gist." if res == "uploaded" else f"Backup: {res}.")
+                            except Exception as exc:
+                                send_reply(chat_id, f"⚠️ Backup failed: {html.escape(str(exc)[:200])}")
+                    elif cmd == "/update":
+                        send_reply(chat_id, "🔄 Checking GitHub for a new version…")
+                        status, changed, err = self_update()
+                        if status == "updated":
+                            send_reply(chat_id, "✅ Updated: <code>" + html.escape(", ".join(changed)) + "</code>\nRestarting now…")
+                            flush_ready_albums(force=True)
+                            RESTART.set()
+                            STOP.set()
+                            WAKE.set()
+                        elif status == "current":
+                            send_reply(chat_id, "✅ Already up to date.")
+                        else:
+                            send_reply(chat_id, f"⚠️ Update failed, nothing was changed: {html.escape(err[:300])}")
                     elif cmd == "/retry":
                         n_back = db.requeue_failed()
                         send_reply(chat_id, f"🔁 Put <b>{n_back}</b> failed item(s) back in the queue." if n_back else "No failed items.")
@@ -802,6 +971,11 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
             if not STOP.is_set():
                 log.warning("Polling error: %s", exc)
                 STOP.wait(5)
+    if RESTART.is_set():
+        try:                                                # confirm handled updates so /update is not delivered again
+            tg_call(cfg, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1})
+        except Exception:
+            pass
 
 
 def main() -> int:
@@ -825,11 +999,38 @@ def main() -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _stop)
 
+    state_path = gist_backup.default_paths()[1] if gist_backup else Path("forwarder_state.json")
+    backup_on = bool(gist_backup and gist_backup.enabled())
+    if backup_on:
+        try:
+            gist_backup.restore_if_missing(cfg.db_path, state_path)
+        except Exception as exc:
+            log.warning("Could not restore from gist (starting with local data): %s", exc)
+
     db = QueueDB(cfg.db_path)
+    if backup_on:
+        threading.Thread(
+            target=gist_backup.run_loop,
+            args=(cfg.db_path, state_path, STOP, env_int("BACKUP_MINUTES", 15, 1, 1440)),
+            daemon=True,
+        ).start()
     try:
         run_bot(cfg, db)
+        if backup_on:
+            try:
+                gist_backup.backup(cfg.db_path, state_path)            # last copy before exit / restart
+            except Exception as exc:
+                log.warning("Final backup failed: %s", exc)
     finally:
         db.close()
+    if RESTART.is_set():
+        if os.environ.get("RUN_BOTH"):
+            return RESTART_EXIT_CODE                                   # run_both.py restarts both programs
+        log.info("Restarting with the new version...")
+        try:
+            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:])
+        except OSError as exc:
+            log.warning("Could not restart (%s); the new version loads at the next start.", exc)
     return 0
 
 
