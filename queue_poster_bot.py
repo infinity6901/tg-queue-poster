@@ -181,7 +181,7 @@ class Config:
         self.token = (e("TELEGRAM_BOT_TOKEN") or e("BOT_TOKEN") or "").strip()
         self.chat_id = (e("TELEGRAM_CHAT_ID") or "").strip()
         self.admin_ids = {int(x) for x in re.findall(r"\d+", e("ADMIN_USER_ID") or "")}
-        self.posts_per_run = env_int("POSTS_PER_RUN", 1, 1, 10)
+        self.posts_per_run = env_int("POSTS_PER_RUN", 1, 1, 100)
         self.interval_min = env_int("INTERVAL_MINUTES", 60, 1, 1440)
         self.random_min = env_int("RANDOM_MIN_MINUTES", 0, 0, 1440)
         self.random_max = env_int("RANDOM_MAX_MINUTES", 0, 0, 1440)
@@ -861,7 +861,7 @@ def apply_saved_settings(cfg: Config, db: QueueDB) -> None:
     _i("interval", "interval_min", 1, 1440)
     _i("random_min", "random_min", 0, 1440)
     _i("random_max", "random_max", 0, 1440)
-    _i("posts_per_run", "posts_per_run", 1, 10)
+    _i("posts_per_run", "posts_per_run", 1, 100)
     cm = db.get_setting("caption_mode")
     if cm in ("tags", "full", "none"):
         cfg.caption_mode = cm
@@ -1015,7 +1015,7 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                     elif cmd == "/post":
                         flush_ready_albums(force=True)
                         n_req = int(args[0]) if args and args[0].isdigit() else cfg.posts_per_run
-                        sent = post_random_batch(cfg, db, max(1, min(10, n_req)))
+                        sent = post_random_batch(cfg, db, max(1, min(100, n_req)))
                         send_reply(chat_id, f"✅ Posted <b>{sent}</b> item(s) to channel." if sent else "⚠️ Queue is empty.")
                     elif cmd in ("/fwd", "/forwarder", "/backfill"):
                         fargs = (["backfill"] + args) if cmd == "/backfill" else args
