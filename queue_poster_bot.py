@@ -716,7 +716,7 @@ FWD_HELP = (
     "<code>/backfill 50</code> · last 50 posts per source\n"
     "<code>/backfill all</code> · whole history (from the saved checkpoint)\n"
     "<code>/backfill from=2026-11-30 to=2026-12-06 dry</code> · date window, preview only\n"
-    "  options: <code>from_id=N</code> <code>to_id=N</code> <code>source=@chan</code> <code>reset</code> (ignore checkpoint) "
+    "  options: <code>from_id=N</code> <code>to_id=N</code> <code>source=@chan</code> <code>reset</code> (redo even what an earlier run already handled) "
     "<code>dry</code> (log only); times: <code>from=2026-11-30T09:00</code>\n"
     "<code>/fwd set backfill_delay 5</code> · change a setting (<code>/fwd set</code> lists them; <code>reset</code> restores the default)\n"
     "<code>/fwd set skip_words +vip -promo</code> · add / remove list items (or give a full list; <code>none</code> clears)\n"

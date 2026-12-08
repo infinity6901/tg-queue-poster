@@ -100,7 +100,7 @@ When `channel_forwarder.py` runs next to the poster (same folder, or the same `C
 | `/backfill … dry` | Preview only: logs what would be kept or skipped, forwards nothing |
 | `/backfill … source=@chan` | Only that source (`@username`, id or part of the title) |
 | `/backfill … from_id=N to_id=N` | Limit by message id |
-| `/backfill … reset` | Ignore the saved checkpoint for this run |
+| `/backfill … reset` | Redo posts even if an earlier run (or live forwarding) already handled them |
 | `/fwd set key value` | Change a setting while it runs (see below). `/fwd set` lists the keys; `/fwd set key reset` restores the default |
 | `/fwd pause`, `/fwd resume` | Hold or release forwarding (live posts wait and go out after resume) |
 | `/fwd cancel` | Stop the running backfill and drop queued ones |
@@ -113,7 +113,7 @@ When `channel_forwarder.py` runs next to the poster (same folder, or the same `C
 | `/fwd joins` | Count pending join requests of your channel (set `/fwd set joins_channel @chan` first) |
 | `/fwd joins approve 50` / `approve all` / `stop` | Approve the backlog slowly, one every `joins_delay` seconds (default 1.5). Uses the forwarder's user session, so that account must be a channel admin with the invite-users right. Bots cannot see this backlog |
 
-Backfills run alongside live forwarding, one at a time, and the forwarder messages you when each one starts and finishes. A date-window backfill never moves the checkpoint, so testing a week of history can't make a later full backfill skip older posts.
+Backfills run alongside live forwarding, one at a time, and the forwarder messages you when each one starts and finishes. The forwarder remembers which message ids of each source it has already handled, whatever kind of run did it, so a later backfill (for example a date window over all sources) skips what is finished and only does what is new. Use `source=@chan` to limit a run to one channel. A date-window backfill never moves the resume checkpoint, so testing a week of history can't make a later full backfill skip older posts.
 
 Settings you can change: `media_only`, `photos_only`, `skip_forwards`, `skip_links`, `skip_buttons`, `drop_author`, `dry_run` (on/off), `max_caption_len`, `forward_delay`, `backfill_delay`, `joins_delay` (seconds), `skip_words`, `allow_links`, `sources`, `target`, `joins_channel` (`/fwd source` and `/fwd target` are friendlier ways to change the first two). List settings take a full list (`/fwd set skip_words vip promo`), `+item` / `-item` to add or remove (`/fwd set skip_words +ads -promo`), or `none` to clear. Changes are saved (in `forwarder_settings.json`, included in the gist backup) and survive restarts; `dry_run` is the exception and always resets to off on restart. `sources` and `target` restart the forwarder to take effect.
 
