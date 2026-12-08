@@ -66,6 +66,7 @@ Optional:
 | `/retry` | Put failed items back in the queue |
 | `/fwd`, `/backfill …` | Control the channel forwarder (status, backfill, settings): see below |
 | `/backup` | Back up to the gist right now |
+| `/restore` | Show what the gist holds, then `/restore confirm` (within 2 minutes) replaces the current queue, bot settings and forwarder checkpoint/settings with it and restarts. The data you had is kept as `*.pre-restore` files next to the originals |
 | `/update` | Download the newest scripts from GitHub, install them and restart (see below) |
 | `/clear` | Delete queued items and forget their dedupe keys, so they can be queued again |
 | any other message | Shows queue status |
@@ -126,7 +127,7 @@ Set `SELF_UPDATE=1` (and `SELF_UPDATE_HOURS`) to also check automatically. Use `
 
 ## Backup to a GitHub gist
 
-Set `GIST_TOKEN` to a GitHub token with **only the `gist` scope**. The bot then uploads the queue (queued and failed items, dedupe keys, `/set` settings) and the forwarder's `forwarder_state.json` a few minutes after something changes (`BACKUP_MINUTES`, default 15), and restores them on start when the local files are missing. `/backup` uploads immediately. The bot token and Telegram session are never uploaded.
+Set `GIST_TOKEN` to a GitHub token with **only the `gist` scope**. The bot then uploads the queue (queued and failed items, dedupe keys, `/set` settings) and the forwarder's `forwarder_state.json` a few minutes after something changes (`BACKUP_MINUTES`, default 15), and restores them on start when the local files are missing. `/backup` uploads immediately; `/restore` brings the gist copy back on demand (the automatic restore on start only fills in files that are missing). The bot token and Telegram session are never uploaded.
 
 The gist is found by its description, so you don't need `GIST_ID` unless you want to pin one. A "secret" gist is unlisted, not private: anyone with its link can read it. It contains file ids, captions and channel ids.
 

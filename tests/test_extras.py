@@ -70,6 +70,44 @@ class Backup(unittest.TestCase):
         # posted media is dedupe-protected after the restore
         self.assertFalse(db2.enqueue([media(1)], [9])[0] and db2.enqueue([media(2)], [9])[0])
 
+    def test_restore_now_replaces_and_keeps_safety_copy(self):
+        db_path, state = self.d / "q.db", self.d / "state.json"
+        db = q.QueueDB(db_path)
+        db.enqueue([media(1)], [1])
+        db.set_setting("interval", "30")
+        db.close()
+        state.write_text('{"1": 5}')
+        g.backup(db_path, state)
+        info = g.describe_remote()
+        self.assertEqual((info["queued"], info["has_state"]), (1, True))
+        # local data drifts after the backup
+        db = q.QueueDB(db_path)
+        db.enqueue([media(2)], [2]); db.enqueue([media(3)], [3])
+        db.set_setting("interval", "99")
+        db.close()
+        state.write_text('{"1": 77}')
+        done = g.restore_now(db_path, state)
+        self.assertIn("queue and bot settings", done)
+        db = q.QueueDB(db_path)
+        self.assertEqual(db.stats()["queued"], 1)
+        self.assertEqual(db.get_setting("interval"), "30")
+        db.close()
+        self.assertEqual(json.loads(state.read_text()), {"1": 5})
+        # the pre-restore copies hold what was there before
+        old = q.QueueDB(Path(str(db_path) + ".pre-restore"))
+        self.assertEqual(old.stats()["queued"], 3)
+        old.close()
+        self.assertEqual(json.loads((self.d / "state.json.pre-restore").read_text()), {"1": 77})
+
+    def test_restore_now_without_backup_changes_nothing(self):
+        self.fake.files = None
+        db_path, state = self.d / "q.db", self.d / "s.json"
+        q.QueueDB(db_path).enqueue([media(1)], [1])
+        self.assertIsNone(g.describe_remote())
+        with self.assertRaises(RuntimeError):
+            g.restore_now(db_path, state)
+        self.assertEqual(q.QueueDB(db_path).stats()["queued"], 1)
+
     def test_nothing_overwritten_when_present_and_disabled(self):
         db_path, state = self.d / "q.db", self.d / "s.json"
         q.QueueDB(db_path).enqueue([media(1)], [1])

@@ -271,6 +271,75 @@ def restore_if_missing(db_path: Path, state_path: Path) -> List[str]:
     return restored
 
 
+def describe_remote() -> Optional[dict]:
+    """What the gist holds right now (for the /restore preview), or None when there is no backup."""
+    if not enabled():
+        return None
+    gist_id = find_gist_id()
+    if not gist_id:
+        return None
+    g = _api("GET", f"/gists/{gist_id}") or {}
+    files = _gist_files(gist_id)
+    info = {"updated": str(g.get("updated_at") or ""), "queued": 0, "failed": 0, "posted_keys": 0,
+            "has_queue": False, "has_state": STATE_FILE in files, "has_settings": SETTINGS_FILE in files}
+    if files.get(QUEUE_FILE):
+        data = unpack(files[QUEUE_FILE])
+        items = data.get("items", [])
+        info["has_queue"] = True
+        info["queued"] = sum(1 for d in items if d.get("status") in ("queued", "posting"))
+        info["failed"] = sum(1 for d in items if d.get("status") == "failed")
+        info["posted_keys"] = len(data.get("seen_keys", []))
+    return info
+
+
+def restore_now(db_path: Path, state_path: Path) -> List[str]:
+    """Replace the local data with the gist's copy (unlike restore_if_missing, which only fills gaps).
+
+    Everything is downloaded and decoded before anything is touched. The current queue is first copied to
+    '<db>.pre-restore', the forwarder files to '*.pre-restore' too. Returns what was restored."""
+    if not enabled():
+        raise RuntimeError("GIST_TOKEN is not set")
+    gist_id = find_gist_id()
+    if not gist_id:
+        raise RuntimeError("no backup gist found")
+    files = _gist_files(gist_id)
+    data = unpack(files[QUEUE_FILE]) if files.get(QUEUE_FILE) else None
+    if data is None and not files.get(STATE_FILE) and not files.get(SETTINGS_FILE):
+        raise RuntimeError("the gist has no backup files")
+    restored: List[str] = []
+    if data is not None:
+        if db_path.is_file():
+            src = sqlite3.connect(str(db_path), timeout=20)
+            dst = sqlite3.connect(str(db_path) + ".pre-restore")
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            conn = sqlite3.connect(str(db_path), timeout=30)
+            try:
+                with conn:
+                    for table in ("queue_items", "seen_keys", "settings"):
+                        try:
+                            conn.execute(f"DELETE FROM {table}")
+                        except sqlite3.OperationalError:
+                            pass
+            finally:
+                conn.close()
+        import_queue(db_path, data)
+        restored.append("queue and bot settings")
+    for name, path, label in ((STATE_FILE, state_path, "forwarder checkpoint"),
+                              (SETTINGS_FILE, state_path.with_name(SETTINGS_FILE), "forwarder settings")):
+        if files.get(name):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_file():
+                path.with_name(path.name + ".pre-restore").write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+            path.write_text(files[name], encoding="utf-8")
+            restored.append(label)
+    log.info("Restored from gist (replace): %s", ", ".join(restored))
+    return restored
+
+
 def run_loop(db_path: Path, state_path: Path, stop: threading.Event, minutes: int = 15) -> None:
     """Background thread: upload when the data changed, at most once per `minutes`."""
     next_at = time.time() + 60

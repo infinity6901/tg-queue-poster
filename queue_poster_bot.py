@@ -611,6 +611,7 @@ BOT_COMMANDS = [
     {"command": "fwd", "description": "Forwarder status and control: /fwd help"},
     {"command": "backfill", "description": "Forward past posts: /backfill 50 | from=DATE to=DATE"},
     {"command": "backup", "description": "Back up to the GitHub gist now"},
+    {"command": "restore", "description": "Restore from the GitHub gist (asks to confirm)"},
     {"command": "update", "description": "Update the bots from GitHub and restart"},
 ]
 
@@ -973,6 +974,7 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
     album_lock = threading.Lock()
     album_buf: Dict[str, dict] = {}
     next_run_box = [time.time() + cfg.next_delay_seconds()]
+    restore_pending: Dict[int, float] = {}                   # chat id -> when a /restore preview stops being confirmable
 
     def send_reply(chat_id: int, text: str) -> None:
         try:
@@ -1016,7 +1018,7 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
             f"• Caption: <b>{html.escape(cfg.caption_mode)}</b> · Extra tags: <code>{html.escape(cfg.extra_hashtags or '(none)')}</code>\n\n"
             + (f"⚠️ {st['failed']} failed item(s): <code>/retry</code> puts them back.\n" if st["failed"] else "")
             + "\nCommands: <code>/post [n]</code> · <code>/pause</code> · <code>/resume</code> · "
-            "<code>/set interval 45</code> · <code>/set random 30 90</code> · <code>/retry</code> · <code>/clear</code> · <code>/fwd</code> · <code>/backup</code> · <code>/update</code>"
+            "<code>/set interval 45</code> · <code>/set random 30 90</code> · <code>/retry</code> · <code>/clear</code> · <code>/fwd</code> · <code>/backup</code> · <code>/restore</code> · <code>/update</code>"
         )
 
     def scheduler_loop() -> None:
@@ -1177,6 +1179,44 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                                 send_reply(chat_id, "☁️ Backup saved to your gist." if res == "uploaded" else f"Backup: {res}.")
                             except Exception as exc:
                                 send_reply(chat_id, f"⚠️ Backup failed: {html.escape(str(exc)[:200])}")
+                    elif cmd == "/restore":
+                        if not (gist_backup and gist_backup.enabled()):
+                            send_reply(chat_id, "Backups are off. Set <code>GIST_TOKEN</code> (a GitHub token with only the gist scope).")
+                        elif args and args[0].lower() == "confirm":
+                            if restore_pending.pop(chat_id, 0) < time.time():
+                                send_reply(chat_id, "Nothing to confirm (or it timed out). Send <code>/restore</code> first.")
+                            else:
+                                try:
+                                    done = gist_backup.restore_now(cfg.db_path, gist_backup.default_paths()[1])
+                                except Exception as exc:
+                                    send_reply(chat_id, f"⚠️ Restore failed, nothing was replaced: {html.escape(str(exc)[:250])}")
+                                else:
+                                    send_reply(chat_id, "✅ Restored: " + html.escape(", ".join(done)) + ".\nRestarting to load it…")
+                                    if read_forwarder_status() is not None and not os.environ.get("RUN_BOTH"):
+                                        send_control("restart", {}, chat_id)
+                                    RESTART.set()
+                                    STOP.set()
+                                    WAKE.set()
+                        else:
+                            try:
+                                info = gist_backup.describe_remote()
+                            except Exception as exc:
+                                info = None
+                                send_reply(chat_id, f"⚠️ Couldn't read the gist: {html.escape(str(exc)[:250])}")
+                            else:
+                                if not info:
+                                    send_reply(chat_id, "No backup found in your gist yet. Use <code>/backup</code> first.")
+                                else:
+                                    restore_pending[chat_id] = time.time() + 120
+                                    st_now = db.stats()
+                                    send_reply(chat_id, (
+                                        f"☁️ <b>Backup</b> from <code>{html.escape(info['updated'] or 'unknown')}</code>: "
+                                        f"{info['queued']} queued, {info['failed']} failed, {info['posted_keys']} posted/dedupe keys"
+                                        f"{', forwarder checkpoint' if info['has_state'] else ''}"
+                                        f"{', forwarder settings' if info['has_settings'] else ''}.\n\n"
+                                        f"⚠️ This <b>replaces</b> the current queue ({st_now['queued']} queued), bot settings and forwarder data, "
+                                        "then restarts the bot. A copy of what you have now is kept next to the files as <code>*.pre-restore</code>.\n"
+                                        "Send <code>/restore confirm</code> within 2 minutes to go ahead."))
                     elif cmd == "/update":
                         send_reply(chat_id, "🔄 Checking GitHub for a new version…")
                         status, changed, err = self_update()
