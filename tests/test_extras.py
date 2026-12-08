@@ -176,6 +176,10 @@ class Misc(unittest.TestCase):
             (Path(d) / "channel_forwarder.py").write_text("")
             cmds = rb.build_commands()
         self.assertEqual(cmds["forwarder"][-2:], ["--backfill", "5"])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(rb, "HERE", Path(d)), mock.patch.dict(
+                os.environ, {"TG_API_ID": "1", "TG_API_HASH": "h", "SOURCE_CHANNELS": "", "TARGET_BOT": ""}):
+            (Path(d) / "channel_forwarder.py").write_text("")
+            self.assertIn("forwarder", rb.build_commands())          # sources/target can come from the admin DM
         with tempfile.TemporaryDirectory() as d, mock.patch.object(rb, "HERE", Path(d)):
             (Path(d) / "run_both.py").write_text("new")
             (Path(d) / "run_both.py.bak").write_text("old")

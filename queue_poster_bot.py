@@ -67,7 +67,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 try:
     import gist_backup
@@ -180,6 +180,7 @@ class Config:
         e = os.environ.get
         self.token = (e("TELEGRAM_BOT_TOKEN") or e("BOT_TOKEN") or "").strip()
         self.chat_id = (e("TELEGRAM_CHAT_ID") or "").strip()
+        self.env_chat_id = self.chat_id                      # /set channel overrides it; /set channel reset goes back to this
         self.admin_ids = {int(x) for x in re.findall(r"\d+", e("ADMIN_USER_ID") or "")}
         self.posts_per_run = env_int("POSTS_PER_RUN", 1, 1, 100)
         self.interval_min = env_int("INTERVAL_MINUTES", 60, 1, 1440)
@@ -718,6 +719,9 @@ FWD_HELP = (
     "<code>dry</code> (log only); times: <code>from=2026-11-30T09:00</code>\n"
     "<code>/fwd set backfill_delay 5</code> · change a setting (<code>/fwd set</code> lists them; <code>reset</code> restores the default)\n"
     "<code>/fwd set skip_words +vip -promo</code> · add / remove list items (or give a full list; <code>none</code> clears)\n"
+    "<code>/fwd source</code> · list · <code>/fwd source add @chan</code> · <code>remove @chan</code> · <code>set @a @b</code> (numeric ids work; the forwarder's account must have joined)\n"
+    "<code>/fwd target</code> · show · <code>/fwd target here</code> (this bot) · <code>/fwd target @otherbot</code>\n"
+    "<code>/set channel @yourchannel</code> · where this bot posts (it must be an admin there)\n"
     "<code>/fwd joins</code> · pending join requests of your channel (<code>/fwd set joins_channel @chan</code> first)\n"
     "<code>/fwd joins approve 50</code> · <code>approve all</code> · <code>stop</code> (paced by <code>joins_delay</code>)\n"
     "<code>/fwd pause</code> · <code>/fwd resume</code> · <code>/fwd cancel</code> (stop the running backfill) · "
@@ -738,6 +742,19 @@ def parse_joins_args(args: List[str]) -> Tuple[Optional[dict], str]:
             return {"action": "approve", "amount": amt}, ""
         return None, "Give an amount: /fwd joins approve 50 (or approve all)"
     return None, "Use /fwd joins, /fwd joins approve N|all or /fwd joins stop"
+
+
+def parse_fwd_source_args(args: List[str]) -> Tuple[Optional[Tuple[str, str]], str]:
+    """`/fwd source add|remove|set <refs...>` -> ("sources", value for `/fwd set`), or (None, reason)."""
+    act = args[0].lower() if args else ""
+    refs = [a.strip(",;") for a in args[1:] if a.strip(",;")]
+    if act in ("add", "+") and refs:
+        return ("sources", " ".join("+" + r for r in refs)), ""
+    if act in ("remove", "rm", "del", "delete", "-") and refs:
+        return ("sources", " ".join("-" + r for r in refs)), ""
+    if act in ("set", "only", "replace") and refs:
+        return ("sources", " ".join(refs)), ""
+    return None, "Use /fwd source add @chan, /fwd source remove @chan or /fwd source set @a @b"
 
 
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2})?$")
@@ -893,6 +910,40 @@ def apply_saved_settings(cfg: Config, db: QueueDB) -> None:
     qh = db.get_setting("quiet_hours")
     if qh:
         cfg.quiet_hours = None if qh == "__NONE__" else parse_quiet_hours(qh)
+    cfg.chat_id = db.get_setting("chat_id") or cfg.env_chat_id
+
+
+def parse_channel_ref(raw: str) -> Optional[Union[int, str]]:
+    """'@name', 't.me/name', 'https://t.me/name' or a numeric id (-100...) -> value for Bot API chat_id."""
+    r = (raw or "").strip()
+    r = re.sub(r"^(https?://)?(t|telegram)\.me/", "", r, flags=re.I).strip("/ ")
+    if re.fullmatch(r"-?\d{5,}", r):
+        return int(r)
+    r = r.lstrip("@")
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", r):
+        return "@" + r
+    return None
+
+
+def check_channel(cfg: Config, ref: Union[int, str]) -> Tuple[Optional[dict], str]:
+    """Ask Telegram about the channel/group. Returns (chat, "") when this bot can post there, else (chat or None, reason)."""
+    try:
+        chat = tg_call(cfg, "getChat", {"chat_id": ref})
+    except TelegramError as exc:
+        return None, f"Telegram can't find it ({exc.desc}). Add the bot to the channel as an admin first."
+    try:
+        me = tg_call(cfg, "getMe")
+        member = tg_call(cfg, "getChatMember", {"chat_id": chat["id"], "user_id": me["id"]})
+    except TelegramError as exc:
+        return chat, f"I can't see my own role there ({exc.desc}). Make the bot an admin."
+    status = member.get("status")
+    if chat.get("type") == "channel":
+        ok = status == "creator" or (status == "administrator" and member.get("can_post_messages"))
+        why = "the bot must be an admin of the channel with the Post messages right"
+    else:
+        ok = status in ("creator", "administrator", "member")
+        why = "the bot must be a member of the group"
+    return chat, ("" if ok else why)
 
 
 class _Health(BaseHTTPRequestHandler):
@@ -961,6 +1012,7 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
             f"• Queued: <b>{st['queued']}</b> ({st['queued_albums']} albums, {st['queued_singles']} singles)\n"
             f"• Posted: <b>{st['posted']}</b> · Failed: <b>{st['failed']}</b> · Deduped keys: <b>{st['seen_keys']}</b>\n"
             f"• Schedule: <b>{sched}</b> ({cfg.posts_per_run}/drop) · Next in <b>{mins}m {secs:02d}s</b>\n"
+            f"• Channel: <code>{html.escape(str(cfg.chat_id))}</code>\n"
             f"• Caption: <b>{html.escape(cfg.caption_mode)}</b> · Extra tags: <code>{html.escape(cfg.extra_hashtags or '(none)')}</code>\n\n"
             + (f"⚠️ {st['failed']} failed item(s): <code>/retry</code> puts them back.\n" if st["failed"] else "")
             + "\nCommands: <code>/post [n]</code> · <code>/pause</code> · <code>/resume</code> · "
@@ -1064,6 +1116,41 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                             else:
                                 send_control("backfill", job, chat_id)
                                 send_reply(chat_id, "📨 Sent to the forwarder." if running else "ℹ️ The forwarder is not running; the backfill starts when it does.")
+                        elif sub in ("source", "sources", "src"):
+                            if not rest or rest[0].lower() in ("list", "show"):
+                                st_now = read_forwarder_status()
+                                srcs = (st_now or {}).get("sources") or []
+                                cfgd = ((st_now or {}).get("settings") or {}).get("sources") or []
+                                send_reply(chat_id, "📡 <b>Sources</b>: " + (html.escape(", ".join(srcs)) if srcs else "(none resolved)")
+                                           + ("\nConfigured: <code>" + html.escape(", ".join(cfgd)) + "</code>" if cfgd else "")
+                                           + ("\n⚠️ " + html.escape("; ".join(st_now.get("problems") or [])) if (st_now or {}).get("problems") else ""))
+                            else:
+                                parsed, err = parse_fwd_source_args(rest)
+                                if parsed is None:
+                                    send_reply(chat_id, f"⚠️ {html.escape(err)}")
+                                else:
+                                    send_control("set", {"key": parsed[0], "value": parsed[1]}, chat_id)
+                                    if not running:
+                                        send_reply(chat_id, "ℹ️ The forwarder is not running; this applies when it starts.")
+                        elif sub == "target":
+                            arg = rest[0] if rest else ""
+                            if not arg:
+                                st_now = read_forwarder_status()
+                                cur = ((st_now or {}).get("settings") or {}).get("target") or "(none)"
+                                send_reply(chat_id, f"🎯 Forwarder target: <code>{html.escape(str(cur))}</code>\n"
+                                                    "<code>/fwd target here</code> sets it to this bot.")
+                            else:
+                                if arg.lower() in ("here", "me", "this"):
+                                    try:
+                                        uname = str(tg_call(cfg, "getMe").get("username") or "")
+                                    except TelegramError as exc:
+                                        uname = ""
+                                        send_reply(chat_id, f"⚠️ Couldn't read this bot's username: {html.escape(str(exc))}")
+                                    arg = "@" + uname if uname else ""
+                                if arg:
+                                    send_control("set", {"key": "target", "value": arg}, chat_id)
+                                    if not running:
+                                        send_reply(chat_id, "ℹ️ The forwarder is not running; this applies when it starts.")
                         elif sub in ("joins", "join"):
                             jargs, err = parse_joins_args(rest)
                             if jargs is None:
@@ -1140,6 +1227,24 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                             db.set_setting("extra_hashtags", "__NONE__" if val.lower() == "none" else val)
                             apply_saved_settings(cfg, db)
                             send_reply(chat_id, f"✅ Extra hashtags set to <code>{html.escape(cfg.extra_hashtags or '(none)')}</code>.")
+                        elif k in ("channel", "target", "chat", "chat_id"):
+                            if val.lower() in ("reset", "default"):
+                                db.set_setting("chat_id", "")
+                                apply_saved_settings(cfg, db)
+                                send_reply(chat_id, f"✅ Posting channel back to <code>{html.escape(str(cfg.chat_id))}</code> (from .env).")
+                            else:
+                                ref = parse_channel_ref(val)
+                                if ref is None:
+                                    send_reply(chat_id, "Use <code>/set channel @yourchannel</code> or the numeric id (<code>-1001234567890</code>).")
+                                else:
+                                    chat_info, why = check_channel(cfg, ref)
+                                    if why:
+                                        send_reply(chat_id, f"⚠️ Not changed: {html.escape(why)}")
+                                    else:
+                                        db.set_setting("chat_id", str(chat_info["id"]))
+                                        apply_saved_settings(cfg, db)
+                                        send_reply(chat_id, f"✅ Posting to <b>{html.escape(str(chat_info.get('title') or chat_info.get('username') or ref))}</b> "
+                                                            f"(<code>{chat_info['id']}</code>). Takes effect from the next drop.")
                         elif k == "quiet_hours":
                             if val.lower() == "none":
                                 db.set_setting("quiet_hours", "__NONE__")
@@ -1152,9 +1257,9 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                             else:
                                 send_reply(chat_id, "Use <code>/set quiet_hours 23:30-07:00</code> or <code>/set quiet_hours none</code>.")
                         else:
-                            send_reply(chat_id, "Usage: <code>/set interval 60</code> · <code>/set random 30 90</code> · <code>/set posts_per_run 1</code> · <code>/set caption_mode tags|full|none</code> · <code>/set extra_hashtags #tag</code> · <code>/set quiet_hours 23:30-07:00</code>")
+                            send_reply(chat_id, "Usage: <code>/set interval 60</code> · <code>/set random 30 90</code> · <code>/set posts_per_run 1</code> · <code>/set caption_mode tags|full|none</code> · <code>/set extra_hashtags #tag</code> · <code>/set quiet_hours 23:30-07:00</code> · <code>/set channel @yourchannel</code>")
                     elif cmd == "/set":
-                        send_reply(chat_id, "Usage: <code>/set interval 60</code> · <code>/set random 30 90</code> · <code>/set posts_per_run 1</code> · <code>/set caption_mode tags|full|none</code> · <code>/set extra_hashtags #tag</code> · <code>/set quiet_hours 23:30-07:00</code>")
+                        send_reply(chat_id, "Usage: <code>/set interval 60</code> · <code>/set random 30 90</code> · <code>/set posts_per_run 1</code> · <code>/set caption_mode tags|full|none</code> · <code>/set extra_hashtags #tag</code> · <code>/set quiet_hours 23:30-07:00</code> · <code>/set channel @yourchannel</code>")
                     else:
                         send_reply(chat_id, fmt_status())
                     continue

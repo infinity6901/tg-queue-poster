@@ -80,7 +80,7 @@ Settings changed with `/set` are saved in the database and survive restarts.
 python run_both.py
 ```
 
-It restores missing data from the gist, starts the poster and the forwarder (the forwarder only when `TG_API_ID`, `TG_API_HASH` and `SOURCE_CHANNELS` are set), and restarts either one if it crashes. Set `FORWARDER_ARGS` for extra forwarder flags (e.g. `--backfill 50`) and `RUN_FORWARDER=0` to run only the poster. Both programs read the same environment, so one `.env` (or the host's variable panel) is enough.
+It restores missing data from the gist, starts the poster and the forwarder (the forwarder when `TG_API_ID` and `TG_API_HASH` are set; `SOURCE_CHANNELS` and `TARGET_BOT` are optional because you can set them from the admin DM), and restarts either one if it crashes. Set `FORWARDER_ARGS` for extra forwarder flags (e.g. `--backfill 50`) and `RUN_FORWARDER=0` to run only the poster. Both programs read the same environment, so one `.env` (or the host's variable panel) is enough.
 
 The forwarder runs as **your own Telegram account**, so set `TARGET_BOT` to this bot's username and put your own user id in `ADMIN_USER_ID`. You then control the bot from your normal account, in the same chat the forwarded posts arrive in.
 
@@ -105,12 +105,16 @@ When `channel_forwarder.py` runs next to the poster (same folder, or the same `C
 | `/fwd cancel` | Stop the running backfill and drop queued ones |
 | `/fwd reset [@source]` | Clear the saved checkpoint |
 | `/fwd restart` | Restart the forwarder |
+| `/fwd source` | List the source channels (and any that couldn't be found) |
+| `/fwd source add @chan` / `remove @chan` / `set @a @b` | Change which channels are forwarded. Usernames or numeric ids; the forwarder's Telegram account must have joined them. Each name is checked first, a wrong one changes nothing, and the forwarder restarts itself to apply the change |
+| `/fwd target` / `/fwd target here` / `/fwd target @bot` | Show or change where the forwarder sends posts. `here` means this poster bot |
+| `/set channel @yourchannel` | Change the channel this bot posts to (username or `-100…` id). The bot must be an admin with Post messages; it is checked first. `/set channel reset` goes back to `TELEGRAM_CHAT_ID`. Saved in the database, so it is part of the gist backup |
 | `/fwd joins` | Count pending join requests of your channel (set `/fwd set joins_channel @chan` first) |
 | `/fwd joins approve 50` / `approve all` / `stop` | Approve the backlog slowly, one every `joins_delay` seconds (default 1.5). Uses the forwarder's user session, so that account must be a channel admin with the invite-users right. Bots cannot see this backlog |
 
 Backfills run alongside live forwarding, one at a time, and the forwarder messages you when each one starts and finishes. A date-window backfill never moves the checkpoint, so testing a week of history can't make a later full backfill skip older posts.
 
-Settings you can change: `media_only`, `photos_only`, `skip_forwards`, `skip_links`, `skip_buttons`, `drop_author`, `dry_run` (on/off), `max_caption_len`, `forward_delay`, `backfill_delay`, `joins_delay` (seconds), `skip_words`, `allow_links`, `sources`, `target`, `joins_channel`. List settings take a full list (`/fwd set skip_words vip promo`), `+item` / `-item` to add or remove (`/fwd set skip_words +ads -promo`), or `none` to clear. Changes are saved (in `forwarder_settings.json`, included in the gist backup) and survive restarts; `dry_run` is the exception and always resets to off on restart. `sources` and `target` restart the forwarder to take effect.
+Settings you can change: `media_only`, `photos_only`, `skip_forwards`, `skip_links`, `skip_buttons`, `drop_author`, `dry_run` (on/off), `max_caption_len`, `forward_delay`, `backfill_delay`, `joins_delay` (seconds), `skip_words`, `allow_links`, `sources`, `target`, `joins_channel` (`/fwd source` and `/fwd target` are friendlier ways to change the first two). List settings take a full list (`/fwd set skip_words vip promo`), `+item` / `-item` to add or remove (`/fwd set skip_words +ads -promo`), or `none` to clear. Changes are saved (in `forwarder_settings.json`, included in the gist backup) and survive restarts; `dry_run` is the exception and always resets to off on restart. `sources` and `target` restart the forwarder to take effect.
 
 ## Updating with `/update`
 
@@ -136,3 +140,7 @@ python3 -m unittest discover -s tests
 
 - Telegram doesn't allow documents in the same album as photos or videos, so such items are posted as two albums: photos/videos first, then documents.
 - File ids belong to your bot. Media must be sent to this bot, not another one, for the ids to work.
+
+### Setting up from scratch without a `.env` for channels
+
+With only `TG_API_ID`, `TG_API_HASH`, the poster's `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and `ADMIN_USER_ID` set, `run_both.py` starts both programs. The forwarder stays idle (and `/fwd` says why) until you send `/fwd target here` and `/fwd source add @somechannel` from your admin DM. Use `/set channel` to point the poster at a different channel at any time.

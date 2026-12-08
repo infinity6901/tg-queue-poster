@@ -26,6 +26,57 @@ class Parse(unittest.TestCase):
         for bad in (["approve"], ["approve", "0"], ["approve", "x"], ["nope"]):
             self.assertIsNone(q.parse_joins_args(bad)[0], bad)
 
+    def test_source_args(self):
+        self.assertEqual(q.parse_fwd_source_args(["add", "@a", "-1001234"])[0], ("sources", "+@a +-1001234"))
+        self.assertEqual(q.parse_fwd_source_args(["remove", "@a"])[0], ("sources", "-@a"))
+        self.assertEqual(q.parse_fwd_source_args(["remove", "-1001234"])[0], ("sources", "--1001234"))
+        self.assertEqual(q.parse_fwd_source_args(["set", "@a,", "@b"])[0], ("sources", "@a @b"))
+        for bad in ([], ["add"], ["frob", "@a"]):
+            self.assertIsNone(q.parse_fwd_source_args(bad)[0], bad)
+
+    def test_channel_ref(self):
+        self.assertEqual(q.parse_channel_ref("@TheInfinity"), "@TheInfinity")
+        self.assertEqual(q.parse_channel_ref("https://t.me/TheInfinity"), "@TheInfinity")
+        self.assertEqual(q.parse_channel_ref("-1001234567890"), -1001234567890)
+        for bad in ("", "hi", "@a", "two words"):
+            self.assertIsNone(q.parse_channel_ref(bad), bad)
+
+    def test_check_channel(self):
+        cfg = q.Config()
+        def fake(chat_type, status, can_post=True):
+            def call(c, method, payload=None, timeout=40):
+                if method == "getChat":
+                    return {"id": -1009, "type": chat_type, "title": "T"}
+                if method == "getMe":
+                    return {"id": 7}
+                return {"status": status, "can_post_messages": can_post}
+            return call
+        with mock.patch.object(q, "tg_call", fake("channel", "administrator")):
+            self.assertEqual(q.check_channel(cfg, "@t")[1], "")
+        with mock.patch.object(q, "tg_call", fake("channel", "administrator", can_post=False)):
+            self.assertIn("Post messages", q.check_channel(cfg, "@t")[1])
+        with mock.patch.object(q, "tg_call", fake("channel", "member")):
+            self.assertNotEqual(q.check_channel(cfg, "@t")[1], "")
+        with mock.patch.object(q, "tg_call", fake("supergroup", "member")):
+            self.assertEqual(q.check_channel(cfg, "@t")[1], "")
+        def boom(*a, **k):
+            raise q.TelegramError(400, "getChat", "chat not found")
+        with mock.patch.object(q, "tg_call", boom):
+            chat, why = q.check_channel(cfg, "@t")
+            self.assertIsNone(chat)
+            self.assertIn("chat not found", why)
+
+    def test_saved_channel_overrides_env_and_resets(self):
+        cfg = q.Config()
+        cfg.env_chat_id = cfg.chat_id = "-100111"
+        db = q.QueueDB(Path(":memory:"))
+        db.set_setting("chat_id", "-100222")
+        q.apply_saved_settings(cfg, db)
+        self.assertEqual(cfg.chat_id, "-100222")
+        db.set_setting("chat_id", "")
+        q.apply_saved_settings(cfg, db)
+        self.assertEqual(cfg.chat_id, "-100111")
+
     def test_status_shows_joins(self):
         st = {"ts": 0, "settings": {}, "joins": {"running": True, "approved": 40, "target": 100, "failed": 1}}
         self.assertIn("40 of 100", q.fmt_forwarder_status(st))

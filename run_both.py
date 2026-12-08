@@ -9,7 +9,8 @@ For hosts that give you one startup command. Standard library only.
 
 What it does:
   1. Restores missing data (queue database, forwarder checkpoint) from your GitHub gist, if GIST_TOKEN is set.
-  2. Starts the queue poster, and the forwarder when it is configured (TG_API_ID and SOURCE_CHANNELS set).
+  2. Starts the queue poster, and the forwarder when TG_API_ID and TG_API_HASH are set. SOURCE_CHANNELS and TARGET_BOT
+     are optional: leave them out and set them from the admin DM instead (/fwd source add @chan, /fwd target here).
   3. Restarts either one if it crashes (with a growing delay).
   4. When the poster exits with code 75 (after /update), restarts both so the new code is used.
      When the forwarder exits with code 76 (after /fwd set sources|target, /fwd restart), restarts just the forwarder.
@@ -62,10 +63,13 @@ def build_commands() -> Dict[str, List[str]]:
     wanted = (os.environ.get("RUN_FORWARDER") or "1").strip().lower() not in ("0", "false", "no", "off")
     fwd = HERE / "channel_forwarder.py"
     if wanted and fwd.is_file():
-        if os.environ.get("TG_API_ID") and os.environ.get("TG_API_HASH") and os.environ.get("SOURCE_CHANNELS"):
+        if os.environ.get("TG_API_ID") and os.environ.get("TG_API_HASH"):
             cmds["forwarder"] = [sys.executable, str(fwd)] + shlex.split(os.environ.get("FORWARDER_ARGS") or "")
+            if not os.environ.get("SOURCE_CHANNELS") or not os.environ.get("TARGET_BOT"):
+                log.info("Forwarder starts without SOURCE_CHANNELS/TARGET_BOT: set them from the admin DM "
+                         "(/fwd source add @chan, /fwd target here) unless already saved there.")
         else:
-            log.warning("Forwarder not started: set TG_API_ID, TG_API_HASH and SOURCE_CHANNELS.")
+            log.warning("Forwarder not started: set TG_API_ID and TG_API_HASH.")
     return cmds
 
 
