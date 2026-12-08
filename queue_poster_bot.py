@@ -718,10 +718,27 @@ FWD_HELP = (
     "<code>dry</code> (log only); times: <code>from=2026-11-30T09:00</code>\n"
     "<code>/fwd set backfill_delay 5</code> · change a setting (<code>/fwd set</code> lists them; <code>reset</code> restores the default)\n"
     "<code>/fwd set skip_words +vip -promo</code> · add / remove list items (or give a full list; <code>none</code> clears)\n"
+    "<code>/fwd joins</code> · pending join requests of your channel (<code>/fwd set joins_channel @chan</code> first)\n"
+    "<code>/fwd joins approve 50</code> · <code>approve all</code> · <code>stop</code> (paced by <code>joins_delay</code>)\n"
     "<code>/fwd pause</code> · <code>/fwd resume</code> · <code>/fwd cancel</code> (stop the running backfill) · "
     "<code>/fwd reset [@source]</code> (clear checkpoint) · <code>/fwd restart</code>\n\n"
     "<i>Dates are in the host's local time. A date-window backfill never moves the checkpoint.</i>"
 )
+
+def parse_joins_args(args: List[str]) -> Tuple[Optional[dict], str]:
+    """`/fwd joins [count | approve N|all | stop]` -> control args, or (None, reason)."""
+    if not args or args[0].lower() in ("count", "status", "pending"):
+        return {"action": "count"}, ""
+    act = args[0].lower()
+    if act == "stop":
+        return {"action": "stop"}, ""
+    if act == "approve":
+        amt = (args[1] if len(args) > 1 else "").lower()
+        if amt == "all" or (amt.isdigit() and int(amt) > 0):
+            return {"action": "approve", "amount": amt}, ""
+        return None, "Give an amount: /fwd joins approve 50 (or approve all)"
+    return None, "Use /fwd joins, /fwd joins approve N|all or /fwd joins stop"
+
 
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2})?$")
 
@@ -823,6 +840,11 @@ def fmt_forwarder_status(st: Optional[dict]) -> str:
         lines.append("• Backfill: idle")
     if st.get("queued_jobs"):
         lines.append(f"• Queued backfills: {st['queued_jobs']}")
+    jn = st.get("joins") or {}
+    if jn.get("running"):
+        lines.append(f"• Join approval: <b>running</b> · {jn.get('approved', 0)} of {jn.get('target', 0)} approved, failed {jn.get('failed', 0)}")
+    elif jn:
+        lines.append(f"• Join approval: last run approved {jn.get('approved', 0)} of {jn.get('target', 0)}" + (" (stopped)" if jn.get("stopped") else ""))
     lines.append(f"• Live: forwarded <b>{st.get('live_forwarded', 0)}</b>, skipped {st.get('live_skipped', 0)} · last forward {_ago(st.get('last_forward') or 0)}")
     over = set(st.get("overridden") or [])
     lines.append("\n<b>Settings</b> (✎ = changed from DM)")
@@ -1042,6 +1064,14 @@ def run_bot(cfg: Config, db: QueueDB) -> None:
                             else:
                                 send_control("backfill", job, chat_id)
                                 send_reply(chat_id, "📨 Sent to the forwarder." if running else "ℹ️ The forwarder is not running; the backfill starts when it does.")
+                        elif sub in ("joins", "join"):
+                            jargs, err = parse_joins_args(rest)
+                            if jargs is None:
+                                send_reply(chat_id, f"⚠️ {html.escape(err)}")
+                            elif not running:
+                                send_reply(chat_id, "ℹ️ The forwarder is not running; start it first (join requests need its user session).")
+                            else:
+                                send_control("joins", jargs, chat_id)
                         elif sub in ("pause", "resume", "cancel", "restart"):
                             send_control(sub, {}, chat_id)
                             if not running:

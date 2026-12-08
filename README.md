@@ -105,10 +105,12 @@ When `channel_forwarder.py` runs next to the poster (same folder, or the same `C
 | `/fwd cancel` | Stop the running backfill and drop queued ones |
 | `/fwd reset [@source]` | Clear the saved checkpoint |
 | `/fwd restart` | Restart the forwarder |
+| `/fwd joins` | Count pending join requests of your channel (set `/fwd set joins_channel @chan` first) |
+| `/fwd joins approve 50` / `approve all` / `stop` | Approve the backlog slowly, one every `joins_delay` seconds (default 1.5). Uses the forwarder's user session, so that account must be a channel admin with the invite-users right. Bots cannot see this backlog |
 
 Backfills run alongside live forwarding, one at a time, and the forwarder messages you when each one starts and finishes. A date-window backfill never moves the checkpoint, so testing a week of history can't make a later full backfill skip older posts.
 
-Settings you can change: `media_only`, `photos_only`, `skip_forwards`, `skip_links`, `skip_buttons`, `drop_author`, `dry_run` (on/off), `max_caption_len`, `forward_delay`, `backfill_delay` (seconds), `skip_words`, `allow_links`, `sources`, `target`. List settings take a full list (`/fwd set skip_words vip promo`), `+item` / `-item` to add or remove (`/fwd set skip_words +ads -promo`), or `none` to clear. Changes are saved (in `forwarder_settings.json`, included in the gist backup) and survive restarts; `dry_run` is the exception and always resets to off on restart. `sources` and `target` restart the forwarder to take effect.
+Settings you can change: `media_only`, `photos_only`, `skip_forwards`, `skip_links`, `skip_buttons`, `drop_author`, `dry_run` (on/off), `max_caption_len`, `forward_delay`, `backfill_delay`, `joins_delay` (seconds), `skip_words`, `allow_links`, `sources`, `target`, `joins_channel`. List settings take a full list (`/fwd set skip_words vip promo`), `+item` / `-item` to add or remove (`/fwd set skip_words +ads -promo`), or `none` to clear. Changes are saved (in `forwarder_settings.json`, included in the gist backup) and survive restarts; `dry_run` is the exception and always resets to off on restart. `sources` and `target` restart the forwarder to take effect.
 
 ## Updating with `/update`
 

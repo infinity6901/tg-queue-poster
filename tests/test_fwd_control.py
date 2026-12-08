@@ -18,6 +18,18 @@ class Parse(unittest.TestCase):
         for bad in ([], ["dry"], ["50", "60"], ["0"], ["from=yesterday"], ["from_id=x"], ["colour=red"], ["hello"]):
             self.assertIsNone(q.parse_backfill_args(bad)[0], bad)
 
+    def test_joins_args(self):
+        self.assertEqual(q.parse_joins_args([])[0], {"action": "count"})
+        self.assertEqual(q.parse_joins_args(["approve", "50"])[0], {"action": "approve", "amount": "50"})
+        self.assertEqual(q.parse_joins_args(["APPROVE", "All"])[0]["amount"], "all")
+        self.assertEqual(q.parse_joins_args(["stop"])[0], {"action": "stop"})
+        for bad in (["approve"], ["approve", "0"], ["approve", "x"], ["nope"]):
+            self.assertIsNone(q.parse_joins_args(bad)[0], bad)
+
+    def test_status_shows_joins(self):
+        st = {"ts": 0, "settings": {}, "joins": {"running": True, "approved": 40, "target": 100, "failed": 1}}
+        self.assertIn("40 of 100", q.fmt_forwarder_status(st))
+
 
 class Files(unittest.TestCase):
     def setUp(self):
